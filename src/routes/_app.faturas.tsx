@@ -14,12 +14,13 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { Plus, Zap, FileText, Power, PowerOff, Settings, TrendingUp, Pencil, Trash2, Eye, ShieldAlert, Paperclip, Loader2, MessageCircle, Send, RefreshCw, Check, ChevronDown, History, Clock } from "lucide-react";
+import { Plus, Zap, FileText, Power, PowerOff, Settings, TrendingUp, Pencil, Trash2, Eye, ShieldAlert, Paperclip, Loader2, MessageCircle, Send, RefreshCw, Check, ChevronDown, History, Clock, Copy, Download, Share2, Users } from "lucide-react";
 import { CLIENT_COLORS, brl, initial, monthLabelFromISO, getClientButtonStyles, textOnColor } from "@/lib/format";
 import { buildWhatsAppMessage, DEFAULT_WHATSAPP_TEMPLATE, formatPriceKw, type TableData } from "@/lib/whatsapp";
 import { extractPdfText, parseInvoiceText, type DemaeParsed, type EquatorialParsed, type ParsedInvoicePdf } from "@/lib/parseInvoicePdf";
 import { ImportReviewDialog } from "@/components/ImportReviewDialog";
 import { fetchInvoicePdf } from "@/lib/invoicePdf";
+import { renderWaTablePng } from "@/lib/waTableImage";
 import { useState, useEffect } from "react";
 import { toast } from "sonner";
 
@@ -173,6 +174,32 @@ type ExpenseWhatsAppPreview = {
   message_text: string;
   attachment_path: string;
 };
+
+/** Fechamento de um cliente para postar no grupo (tabela em imagem + PDF + legenda). */
+type GroupPackItem = {
+  client_id: string;
+  client_name: string;
+  caption: string;
+  table_data: TableData;
+  attachment_path: string | null;
+};
+
+/** Nome de arquivo seguro: "Regis - Nov 2026 - tabela.png". */
+function packFileName(client: string, month: string, kind: "tabela" | "fatura"): string {
+  const base = `${client} - ${monthLabelFromISO(`${month}-01`).replace("/", " ")} - ${kind}`.replace(/[\\/:*?"<>|]/g, "").trim();
+  return `${base}.${kind === "tabela" ? "png" : "pdf"}`;
+}
+
+function saveBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
 
 /** Status de pagamento em notes: [[status:pendente]] — sem tag = pago */
 function invoicePaymentStatus(notes: string | null | undefined): "pago" | "pendente" {
@@ -426,6 +453,9 @@ function FaturasPage() {
   const [expenseWaSelected, setExpenseWaSelected] = useState<Set<string>>(new Set());
   const [expenseWaSending, setExpenseWaSending] = useState(false);
   const [expenseWaConfirming, setExpenseWaConfirming] = useState(false);
+  const [groupPack, setGroupPack] = useState<GroupPackItem[] | null>(null);
+  const [groupLoading, setGroupLoading] = useState(false);
+  const [groupBusy, setGroupBusy] = useState<string | null>(null);
   const [waConfirming, setWaConfirming] = useState(false);
   const [waHistoryOpen, setWaHistoryOpen] = useState(false);
   const [waExpanded, setWaExpanded] = useState<string | null>(null);
@@ -1070,6 +1100,144 @@ function FaturasPage() {
     qc.invalidateQueries({ queryKey: ["faturas-page"] });
   }
 
+  /** Monta o fechamento do mês para postar no grupo: um item por cliente ativo com fatura lançada (não precisa de telefone). */
+  async function buildGroupPack() {
+    if (!data || !/^\d{4}-\d{2}$/.test(waMonth)) return;
+    setGroupLoading(true);
+    try {
+      const [y, m] = waMonth.split("-").map(Number);
+      const start = `${waMonth}-01`;
+      const end = new Date(y, m, 1).toISOString().slice(0, 10);
+      const { data: invs, error } = await supabase
+        .from("invoices")
+        .select("id,client_id,reference_date,consumption_kw,price_kw,public_lighting,interest_fine,value_without_plant,client_pays,notes,attachment_url")
+        .gte("reference_date", start)
+        .lt("reference_date", end);
+      if (error) throw new Error(error.message);
+      const items: GroupPackItem[] = [];
+      for (const c of data.clients) {
+        if (!c.active) continue;
+        const inv = (invs ?? []).find((i) => i.client_id === c.id);
+        if (!inv) continue;
+        items.push({
+          client_id: c.id,
+          client_name: c.name,
+          caption: buildWhatsAppMessage({
+            clientName: c.name,
+            referenceMonth: waMonth,
+            clientPays: Number(inv.client_pays),
+            dueDate: invoiceDueDate(inv.notes) || null,
+            pixKey: data.pixKey ?? undefined,
+            template: waTemplate ?? undefined,
+          }),
+          table_data: {
+            referenceMonth: waMonth,
+            ucNumber: c.uc_number,
+            consumptionKw: Number(inv.consumption_kw),
+            priceKw: formatPriceKw(Number(inv.price_kw), invoiceExactPrice(inv.notes, Number(inv.price_kw))),
+            publicLighting: Number(inv.public_lighting),
+            interestFine: Number(inv.interest_fine),
+            valueWithoutPlant: Number(inv.value_without_plant),
+            clientPays: Number(inv.client_pays),
+            discountPct: Number(c.discount_pct),
+            color: c.color ?? CLIENT_COLORS[0],
+          },
+          attachment_path: inv.attachment_url ?? null,
+        });
+      }
+      if (items.length === 0) toast.info("Nenhuma fatura lançada neste mês.");
+      const missing = data.clients.filter((c) => c.active && !items.some((i) => i.client_id === c.id)).map((c) => c.name);
+      if (items.length > 0 && missing.length > 0) toast.warning(`Ainda sem fatura no mês: ${missing.join(", ")}`);
+      setGroupPack(items);
+    } catch (e) {
+      toast.error((e as Error)?.message || "Erro ao montar o fechamento");
+    } finally {
+      setGroupLoading(false);
+    }
+  }
+
+  /** Copia a imagem da tabela (cola direto na conversa do WhatsApp). */
+  async function copyGroupTable(it: GroupPackItem) {
+    try {
+      const png = renderWaTablePng(it.client_name, it.table_data);
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+      toast.success(`Tabela de ${it.client_name} copiada. Cole no WhatsApp.`);
+    } catch (e) {
+      toast.error("Não foi possível copiar a imagem. " + ((e as Error)?.message || ""));
+    }
+  }
+
+  async function copyGroupCaption(it: GroupPackItem) {
+    try {
+      await navigator.clipboard.writeText(it.caption);
+      toast.success("Legenda copiada.");
+    } catch (e) {
+      toast.error("Não foi possível copiar a legenda. " + ((e as Error)?.message || ""));
+    }
+  }
+
+  /** Arquivos do cliente: imagem da tabela + PDF da fatura (quando houver). */
+  async function groupFiles(it: GroupPackItem): Promise<File[]> {
+    const png = await renderWaTablePng(it.client_name, it.table_data);
+    const files = [new File([png], packFileName(it.client_name, waMonth, "tabela"), { type: "image/png" })];
+    if (it.attachment_path) {
+      const pdf = await fetchInvoicePdf(it.attachment_path);
+      files.push(new File([pdf], packFileName(it.client_name, waMonth, "fatura"), { type: "application/pdf" }));
+    }
+    return files;
+  }
+
+  /** Celular: abre o compartilhar do sistema (escolhe WhatsApp → grupo) com tabela + PDF + legenda. */
+  async function shareGroupItem(it: GroupPackItem) {
+    setGroupBusy(it.client_id);
+    try {
+      const files = await groupFiles(it);
+      if (navigator.canShare?.({ files })) {
+        await navigator.share({ files, text: it.caption });
+      } else {
+        files.forEach((f) => saveBlob(f, f.name));
+        await navigator.clipboard.writeText(it.caption).catch(() => undefined);
+        toast.info("Este navegador não compartilha arquivos: baixei a tabela e o PDF e copiei a legenda.");
+      }
+    } catch (e) {
+      if ((e as Error)?.name !== "AbortError") toast.error((e as Error)?.message || "Erro ao compartilhar");
+    } finally {
+      setGroupBusy(null);
+    }
+  }
+
+  async function downloadGroupItem(it: GroupPackItem) {
+    setGroupBusy(it.client_id);
+    try {
+      const files = await groupFiles(it);
+      files.forEach((f) => saveBlob(f, f.name));
+    } catch (e) {
+      toast.error((e as Error)?.message || "Erro ao baixar");
+    } finally {
+      setGroupBusy(null);
+    }
+  }
+
+  /** Baixa tabela + PDF de todos os clientes do mês, com nomes padronizados. */
+  async function downloadGroupAll() {
+    if (!groupPack) return;
+    setGroupBusy("all");
+    try {
+      for (const it of groupPack) {
+        const files = await groupFiles(it);
+        for (const f of files) {
+          saveBlob(f, f.name);
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+      toast.success("Arquivos baixados.");
+    } catch (e) {
+      toast.error((e as Error)?.message || "Erro ao baixar");
+    } finally {
+      setGroupBusy(null);
+    }
+  }
+
   async function toggleActive(c: Client) {
     const { error: err } = await supabase.from("clients").update({ active: !c.active }).eq("id", c.id);
     if (err) return toast.error(err.message);
@@ -1170,6 +1338,14 @@ function FaturasPage() {
               {expenseWaSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
               Enviar Despesas
             </Button>
+            <Button
+              onClick={buildGroupPack}
+              disabled={groupLoading}
+              className="gap-2 bg-emerald-600 hover:bg-emerald-600/90 text-white rounded-lg px-4 py-2 font-bold shadow-lg shadow-emerald-600/20 transition-all active:scale-95"
+            >
+              {groupLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Users className="h-4 w-4" />}
+              Fechamento p/ grupo
+            </Button>
             <Button variant="outline" onClick={() => { setWaTemplateDraft(waTemplate ?? DEFAULT_WHATSAPP_TEMPLATE); setWaTemplateOpen(true); }} className="gap-2">
               <Pencil className="h-4 w-4" />
               Editar mensagem
@@ -1180,6 +1356,53 @@ function FaturasPage() {
             </Button>
           </div>
         </div>
+        {groupPack !== null && groupPack.length > 0 ? (
+          <div className="space-y-3 rounded-lg border border-emerald-600/40 bg-emerald-600/5 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-foreground">Fechamento para o grupo — {monthLabelFromISO(`${waMonth}-01`)} ({groupPack.length} clientes)</h3>
+                <p className="text-xs text-muted-foreground">No celular, "Compartilhar" manda tabela + fatura + legenda direto para o WhatsApp.</p>
+              </div>
+              <div className="flex gap-2">
+                <Button variant="outline" size="sm" onClick={() => setGroupPack(null)}>
+                  Fechar
+                </Button>
+                <Button size="sm" onClick={downloadGroupAll} disabled={groupBusy !== null} className="gap-2 bg-emerald-600 hover:bg-emerald-600/90 text-white">
+                  {groupBusy === "all" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                  Baixar tudo
+                </Button>
+              </div>
+            </div>
+            {groupPack.map((it) => (
+              <div key={it.client_id} className="space-y-2 rounded-lg border border-border bg-background p-3">
+                <WaTablePreview clientName={it.client_name} tableData={it.table_data} />
+                <p className="whitespace-pre-line text-xs text-muted-foreground">{renderWaText(it.caption)}</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" onClick={() => shareGroupItem(it)} disabled={groupBusy !== null} className="gap-1 bg-emerald-600 hover:bg-emerald-600/90 text-white">
+                    {groupBusy === it.client_id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
+                    Compartilhar
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => copyGroupTable(it)} className="gap-1">
+                    <Copy className="h-3.5 w-3.5" /> Copiar tabela
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => copyGroupCaption(it)} className="gap-1">
+                    <Copy className="h-3.5 w-3.5" /> Copiar legenda
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => downloadGroupItem(it)} disabled={groupBusy !== null} className="gap-1">
+                    <Download className="h-3.5 w-3.5" /> Baixar tabela + PDF
+                  </Button>
+                  {it.attachment_path ? (
+                    <Button variant="outline" size="sm" onClick={() => openWaPdf(`Fatura — ${it.client_name}`, it.attachment_path!)} className="gap-1">
+                      <Paperclip className="h-3.5 w-3.5" /> Ver fatura
+                    </Button>
+                  ) : (
+                    <span className="self-center text-xs text-amber-600">Sem PDF da fatura neste lançamento</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
         {waPreview !== null && waPreview.length > 0 ? (
           <div className="space-y-3 rounded-lg border border-primary/40 bg-primary/5 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
